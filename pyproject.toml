@@ -26,7 +26,8 @@ dependencies = [
   "tqdm",
   "pyyaml",
   "typer",
-  "haversine"
+  "haversine",
+  "satlaspretrain_models"
 ]
 
 [project.scripts]
