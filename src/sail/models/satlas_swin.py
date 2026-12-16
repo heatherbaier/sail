@@ -16,17 +16,27 @@ from ..core.base_model import BaseModelWrapper
 # right input shape baked in).
 SATLAS_MODEL_IDENTIFIER = "Sentinel2_SwinT_SI_MS"
 
-# The 9 bands SatlasPretrain's Sentinel-2 MS models were trained on: the
-# README (allenai/satlaspretrain_models) only says "4 bands at 10m (R,G,B,
-# NIR) + 5 bands at 20m", not the exact identities/order. This is the
-# standard "every Sentinel-2 band except the 60m atmospheric ones (B1/B9)
-# and the narrow NIR (B8A)" convention used elsewhere in RS self-supervised
-# pretraining (e.g. SeCo) -- HIGH CONFIDENCE BUT NOT YET CONFIRMED against
-# the SatlasPretrain paper's own appendix. Verify before trusting a real
-# training run on this backbone.
+# The 9 bands SatlasPretrain's Sentinel-2 MS models were trained on --
+# confirmed directly from the paper's Appendix C (Bastani et al., ICCV
+# 2023): "B2, B3, B4, B5, B6, B7, B8, B11, and B12", in that order.
 # Indices are positions into THIS project's own 12-band L2A stack (see
 # pipeline_configs/state_registry.yml: B1,B2,B3,B4,B5,B6,B7,B8,B8A,B9,B11,B12).
 SATLAS_SENTINEL2_MS_BAND_INDICES = [1, 2, 3, 4, 5, 6, 7, 10, 11]  # B2,B3,B4,B5,B6,B7,B8,B11,B12
+
+# The first 3 of the 9 selected bands above (B2,B3,B4) use a DIFFERENT
+# normalization than the other 6, per the same Appendix C: "we use RGB
+# bands of Sentinel-2 only: B4, B3, and B2 [from] the 8-bit true-color
+# image product[,] dividing values by 255" for RGB, vs. "dividing the raw
+# 16-bit band values by 8000" for everything else (B5,B6,B7,B8,B11,B12).
+N_SATLAS_RGB_BANDS = 3
+
+# Sentinel-2's TCI (true-color) product is ESA's own standard linear
+# stretch of L2A reflectance DN (quantification value 10000) down to 8-bit:
+# TCI_DN = clip(round(reflectance_DN / 10), 0, 255) -- i.e. reflectance
+# saturates to 255 at 0.255. There's no raw TCI product in this project's
+# own pipeline (only raw L2A reflectance bands), so this emulates it from
+# reflectance rather than reproducing a real TCI file pixel-for-pixel.
+TCI_SATURATION_REFLECTANCE = 0.255
 
 
 class SatlasSwinRegressor(BaseModelWrapper):
@@ -43,10 +53,20 @@ class SatlasSwinRegressor(BaseModelWrapper):
     what full fine-tuning on this task would relearn.
 
     Batches are expected to carry this project's full 12-band stack in
-    `batch["image"]`; SATLAS_SENTINEL2_MS_BAND_INDICES selects + reorders
-    the 9 Satlas was pretrained on before every forward pass, so the
-    dataset/loader stays backbone-agnostic (same 12-band loading for every
-    backbone; only this wrapper knows which subset it actually consumes).
+    `batch["image"]`, Z-SCORE NORMALIZED the usual sail way (TF.normalize
+    with this state's own band_mean/band_std -- see sail/src/sail/data/
+    adapters.py). SATLAS_SENTINEL2_MS_BAND_INDICES selects + reorders the
+    9 Satlas was pretrained on, then every forward pass UN-normalizes back
+    to reflectance (x*std+mean) and RE-normalizes into Satlas's own input
+    scale (see _to_satlas_scale) -- matching Satlas's own preprocessing
+    matters here specifically BECAUSE this backbone is frozen (see
+    freeze_backbone): there's no fine-tuning afterward to paper over a
+    scale mismatch the way SwinRegressor's ImageNet backbone can. The
+    dataset/loader itself stays backbone-agnostic (same 12-band z-scored
+    loading for every backbone; only this wrapper knows which subset it
+    consumes and how to re-scale it). Requires this state's band_mean/
+    band_std at construction time (see band_mean/band_std below) -- there's
+    no way to undo the z-score without them.
 
     Requires the `satlaspretrain_models` package (pip install
     satlaspretrain_models) -- used only to resolve+download the checkpoint
@@ -63,6 +83,8 @@ class SatlasSwinRegressor(BaseModelWrapper):
         freeze_backbone: bool = True,
         model_identifier: str = SATLAS_MODEL_IDENTIFIER,
         band_indices: Optional[list] = None,
+        band_mean: Optional[list] = None,
+        band_std: Optional[list] = None,
     ):
         self.model_kwargs = model_kwargs or {}
         self.num_outputs = num_outputs
@@ -71,6 +93,15 @@ class SatlasSwinRegressor(BaseModelWrapper):
         self.freeze_backbone = freeze_backbone
         self.model_identifier = model_identifier
         self.band_indices = band_indices if band_indices is not None else SATLAS_SENTINEL2_MS_BAND_INDICES
+        if band_mean is None or band_std is None:
+            raise ValueError(
+                "SatlasSwinRegressor needs this state's own band_mean/band_std (the same "
+                "12-band values passed to the dataset config) to undo sail's z-score "
+                "normalization before re-scaling into Satlas's own pretrained input scale -- "
+                "see this class's docstring. Pass them via model.params in the train config."
+            )
+        self.band_mean = band_mean
+        self.band_std = band_std
         self.net: nn.Module | None = None
 
     def build(self) -> nn.Module:
@@ -100,11 +131,28 @@ class SatlasSwinRegressor(BaseModelWrapper):
 
         return self.net
 
-    def _select_bands(self, image: torch.Tensor) -> torch.Tensor:
-        return image[:, self.band_indices]
+    def _to_satlas_scale(self, image: torch.Tensor) -> torch.Tensor:
+        """image: (B, 12, H, W), z-score normalized the usual sail way.
+        Returns (B, 9, H, W) in Satlas's own pretrained input scale --
+        see this class's docstring and the module-level band/scale
+        constants above for exactly what that scale is and why."""
+        selected = image[:, self.band_indices]
+
+        mean = torch.as_tensor(self.band_mean, dtype=image.dtype, device=image.device)[self.band_indices]
+        std = torch.as_tensor(self.band_std, dtype=image.dtype, device=image.device)[self.band_indices]
+        reflectance = selected * std.view(1, -1, 1, 1) + mean.view(1, -1, 1, 1)
+
+        rgb = reflectance[:, :N_SATLAS_RGB_BANDS]
+        other = reflectance[:, N_SATLAS_RGB_BANDS:]
+
+        tci_dn = torch.clamp(torch.round(rgb / TCI_SATURATION_REFLECTANCE * 255.0), 0.0, 255.0)
+        rgb_scaled = tci_dn / 255.0
+        other_scaled = other * 10000.0 / 8000.0
+
+        return torch.cat([rgb_scaled, other_scaled], dim=1)
 
     def forward(self, batch: Dict[str, Any]):
-        out = self.net(self._select_bands(batch["image"]))
+        out = self.net(self._to_satlas_scale(batch["image"]))
         return out, None
 
     def compute_loss(self, pred, batch: Dict[str, Any]):
@@ -125,6 +173,8 @@ class SatlasSwinRegressor(BaseModelWrapper):
             "in_channels": self.in_channels,
             "band_indices": self.band_indices,
             "model_identifier": self.model_identifier,
+            "band_mean": self.band_mean,
+            "band_std": self.band_std,
         }, path)
 
     def load(self, path: str) -> None:
@@ -133,6 +183,8 @@ class SatlasSwinRegressor(BaseModelWrapper):
         self.in_channels = ckpt.get("in_channels", self.in_channels)
         self.band_indices = ckpt.get("band_indices", self.band_indices)
         self.model_identifier = ckpt.get("model_identifier", self.model_identifier)
+        self.band_mean = ckpt.get("band_mean", self.band_mean)
+        self.band_std = ckpt.get("band_std", self.band_std)
         self.build()
         assert self.net is not None
         self.net.load_state_dict(ckpt["state_dict"])
