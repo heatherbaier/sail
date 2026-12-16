@@ -9,6 +9,7 @@ from .coordconv_resnet import CoordConvResNetRegressor  # noqa: F401
 from .biasfield_resnet import BiasFieldResNetRegressor  # noqa: F401
 from .geoconv import GeoConvNativeRegressor  # noqa: F401
 from .swin import SwinRegressor  # noqa: F401
+from .ssl4eo_vit import SSL4EOVitRegressor  # noqa: F401
 from .temporal_resnet import TemporalResNetModule  # noqa: F401
 
 
@@ -21,4 +22,5 @@ ModelRegistry.register("coordConv")(CoordConvResNetRegressor)
 ModelRegistry.register("biasField")(BiasFieldResNetRegressor)
 ModelRegistry.register("geoconv")(GeoConvNativeRegressor)
 ModelRegistry.register("swin")(SwinRegressor)
+ModelRegistry.register("ssl4eo_vit")(SSL4EOVitRegressor)
 ModelRegistry.register("temporal_resnet")(TemporalResNetModule)
