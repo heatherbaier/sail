@@ -29,6 +29,7 @@ dependencies = [
   "haversine",
   "torchgeo",
   "timm"
+  "satlaspretrain_models"
 ]
 
 [project.scripts]
