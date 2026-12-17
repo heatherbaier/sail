@@ -27,6 +27,8 @@ dependencies = [
   "pyyaml",
   "typer",
   "haversine",
+  "torchgeo",
+  "timm"
   "satlaspretrain_models"
 ]
 
