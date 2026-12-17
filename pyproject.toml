@@ -28,7 +28,7 @@ dependencies = [
   "typer",
   "haversine",
   "torchgeo",
-  "timm"
+  "timm",
   "satlaspretrain_models"
 ]
 
